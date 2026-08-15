@@ -1,0 +1,13 @@
+.git
+.gitignore
+.gitattributes
+Dockerfile
+.dockerignore
+README.md
+
+# Build output.
+/shield
+/shield.exe
+/cli.exe
+*.out
+*.test
