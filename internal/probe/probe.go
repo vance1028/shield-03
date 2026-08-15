@@ -1,6 +1,10 @@
 // Package probe runs the ground checks a drive has to pass before it may bore on.
 //
-// A check can take a while, so it is run under a context that bounds it.
+// A check can take a while, so every call takes the caller's context and hands it
+// down to the check. The context belongs to the call, not to the service: a
+// service that kept a context of its own would answer every later call under the
+// deadline and the cancellation of whoever built it, and the caller's own
+// deadline would have no effect at all.
 package probe
 
 import (
@@ -27,12 +31,12 @@ type Config struct {
 const DefaultPerRing = 2 * time.Second
 
 // Runner runs the ground checks.
+//
+// The runner holds no context of its own; every method takes the caller's.
 type Runner struct {
 	store  *store.Store
 	check  Check
 	config Config
-	// ctx is the context every round of this runner is run under.
-	ctx context.Context
 }
 
 // NewRunner builds a runner.
@@ -40,7 +44,7 @@ func NewRunner(st *store.Store, check Check, config Config) *Runner {
 	if config.PerRing <= 0 {
 		config.PerRing = DefaultPerRing
 	}
-	return &Runner{store: st, check: check, config: config, ctx: context.Background()}
+	return &Runner{store: st, check: check, config: config}
 }
 
 // Finding is what the check turned up for one ring.
@@ -79,6 +83,10 @@ type Result struct {
 }
 
 // Round runs the ground check over the next count rings of a drive.
+//
+// The context is the caller's: its deadline bounds the whole round and each
+// ring's check is given a slice of it, and a cancelled caller stops the round
+// between rings.
 func (r *Runner) Round(ctx context.Context, driveID string, count int) (Result, error) {
 	result := Result{DriveID: driveID, Asked: count, Rings: make([]Finding, 0)}
 	if count <= 0 {
@@ -87,7 +95,6 @@ func (r *Runner) Round(ctx context.Context, driveID string, count int) (Result, 
 	if r.check == nil {
 		return result, errs.New(errs.CodeBadRequest, "round: no check was fitted")
 	}
-	ctx = r.ctx
 	if err := ctx.Err(); err != nil {
 		return result, errs.Wrap(errs.CodeCancelled, err, "round: the caller is gone")
 	}
@@ -102,6 +109,7 @@ func (r *Runner) Round(ctx context.Context, driveID string, count int) (Result, 
 	}
 
 	for i := 0; i < count; i++ {
+		// The caller may give up at any point, so the round asks between rings.
 		if err := ctx.Err(); err != nil {
 			result.Code = errs.CodeCancelled
 			result.Detail = err.Error()
@@ -131,9 +139,12 @@ func (r *Runner) Round(ctx context.Context, driveID string, count int) (Result, 
 	return result, nil
 }
 
-// one runs the check of a single ring under its own per ring deadline.
+// one runs the check of a single ring under a slice of the caller's context.
+//
+// The per ring deadline hangs off the context that was handed in, so a caller
+// who gives up cuts the ring's check short as well.
 func (r *Runner) one(ctx context.Context, reach model.Reach, number int) (int, error) {
-	ringCtx, cancel := context.WithTimeout(r.ctx, r.config.PerRing)
+	ringCtx, cancel := context.WithTimeout(ctx, r.config.PerRing)
 	defer cancel()
 	return r.check(ringCtx, reach, number)
 }
